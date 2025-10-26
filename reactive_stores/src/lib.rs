@@ -1375,4 +1375,113 @@ mod tests {
 
         assert_eq!(combined_count.load(Ordering::Relaxed), 3);
     }
+
+    #[tokio::test]
+    async fn patch_on_keyed_vec_updates_keys_onreorder() {
+        use reactive_graph::traits::*;
+        use crate::store_field::StoreField;
+        use crate::StorePath;
+
+        _ = any_spawner::Executor::init_tokio();
+
+        #[derive(Debug, Store, Patch, Default, Clone)]
+        struct KeyedTodos {
+            #[store(key: u32 = |row| row.id)]
+            todos: Vec<KeyedTodo>,
+        }
+
+        #[derive(Debug, Store, Patch, Default, Clone)]
+        struct KeyedTodo {
+            id: u32,
+            label: &'static str,
+        }
+
+        let store = Store::new(KeyedTodos {
+            todos: vec![],
+        });
+        store.todos().patch(vec!{
+            KeyedTodo { id: 4, label: "id4" },
+            KeyedTodo { id: 3, label: "id3" },
+            KeyedTodo { id: 2, label: "id2" },
+            KeyedTodo { id: 1, label: "id1" },
+            KeyedTodo { id: 0, label: "id0" },
+        });
+        //generate the initial set of keys
+        store.todos().update_keys();
+
+        //reorder so that item0 has key 4
+        store.todos().patch(vec!{
+            KeyedTodo { id: 0, label: "id0" },
+            KeyedTodo { id: 1, label: "id1" },
+            KeyedTodo { id: 2, label: "id2" },
+            KeyedTodo { id: 3, label: "id3" },
+            KeyedTodo { id: 4, label: "id4" },
+        });
+        store.todos().update_keys();
+
+        let idx_val = (0..5).map(|_| StoredValue::new(("",0))).collect::<Vec::<_>>();
+        let root_change_count = StoredValue::new(0);
+
+        Effect::new_sync(move |_| {
+            println!("root changed");
+            let _ = store.todos().into_iter();
+            *root_change_count.write_value() += 1;
+        });
+        for (i, (s, v)) in store.todos().into_iter().zip(idx_val.iter()).enumerate() {
+            let v = *v;
+            Effect::new_sync(move |_| {
+                println!("Change: {i} to {}; path: {:?}", s.label().get(), s.path().into_iter().collect::<StorePath>());
+                *v.write_value() = (s.label().get(), v.get_value().1+1);
+            });
+        }
+
+
+        println!("\n\n\nInitial Effect Evals");
+        tick().await;
+
+        //verify initial conditions, after this point the id value for a given index should never change
+        assert_eq!(idx_val[0].get_value(), ("id0", 1));
+        assert_eq!(idx_val[1].get_value(), ("id1", 1));
+        assert_eq!(idx_val[3].get_value(), ("id3", 1));
+        assert_eq!(idx_val[4].get_value(), ("id4", 1));
+        assert_eq!(root_change_count.get_value(), 1);
+
+        println!("\nUpdate id4");
+        store.todos().patch(vec!{
+            KeyedTodo { id: 0, label: "id0" },
+            KeyedTodo { id: 1, label: "id1" },
+            KeyedTodo { id: 2, label: "id2" },
+            KeyedTodo { id: 3, label: "id3" },
+            KeyedTodo { id: 4, label: "id4-new" },
+        });
+        tick().await;
+
+        //verify only affected Effect gets called
+        assert_eq!(idx_val[0].get_value(), ("id0", 1));
+        assert_eq!(idx_val[4].get_value(), ("id4-new", 2));
+        assert_eq!(root_change_count.get_value(), 2);
+
+
+        println!("\nReorder without value change");
+        store.todos().patch(vec!{
+            KeyedTodo { id: 0, label: "id0" },
+            KeyedTodo { id: 1, label: "id1" },
+            KeyedTodo { id: 2, label: "id2" },
+            KeyedTodo { id: 4, label: "id4-new" },
+            KeyedTodo { id: 3, label: "id3" },
+        });
+        //store.todos().update_keys(); //uncomment fixes the value asserts
+        tick().await;
+        //are the updated values correct / following the AtKeyed access?
+        assert_eq!(idx_val[0].get_value().0, "id0");
+        assert_eq!(idx_val[3].get_value().0, "id3");
+        assert_eq!(idx_val[4].get_value().0, "id4-new");
+
+        //are the notify counts correct / following the AtKeyed access?
+        assert_eq!(idx_val[0].get_value().1, 1);
+        assert_eq!(idx_val[3].get_value().1, 1, "id3 over-notified");
+        assert_eq!(idx_val[4].get_value().1, 2, "id4 over-notified");
+        assert_eq!(root_change_count.get_value(), 3);
+
+    }
 }
